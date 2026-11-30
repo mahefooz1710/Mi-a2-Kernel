@@ -1,0 +1,466 @@
+name: Mi A2 (jasmine_sprout) Kernel Build [MaheFooZ1710]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Kaha rakhna hai : <your-repo>/.github/workflows/build_kernel.yml
+# Kaise chalana   : GitHub -> Actions -> "Mi A2 ... Kernel Build" -> Run workflow
+#
+# Branch / kernel / defconfig mapping (device tree se verify kiya hua):
+#   11 -> lineage-18.1 | kernel 4.4.302  | wayne_defconfig
+#   12 -> lineage-19.1 | kernel 4.4.302  | wayne_defconfig
+#   13 -> lineage-20   | kernel 4.19.325 | vendor/sdm660-perf_defconfig
+#                                          + vendor/xiaomi/sdm660.config
+#                                          + vendor/xiaomi/wayne.config
+#   14 -> lineage-21   | kernel 4.19.325 | (upar wala) + vendor/xiaomi/jasmine_sprout.config
+#
+# NOTE: "jasmine_sprout_defconfig" kisi LOS branch me exist nahi karta.
+#       Mi A2 (jasmine_sprout) aur Mi 6X (wayne) same kernel config use karte hain.
+# ─────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_dispatch:
+    inputs:
+      android_ver:
+        description: "ROM base: 11=lineage-18.1 (4.4) | 12=lineage-19.1 (4.4) | 13=lineage-20 (4.19) | 14=lineage-21 (4.19)"
+        required: true
+        default: "11"
+        type: choice
+        options:
+          - "11"
+          - "12"
+          - "13"
+          - "14"
+      localversion:
+        description: "Kernel name suffix (sirf letters, digits, . _ -)"
+        required: false
+        default: "-MaheFooZ1710"
+        type: string
+      slot_mode:
+        description: "Flash target: auto = active slot (normal A/B) | force_a = hamesha boot_a (A-only GPT ke liye)"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - "auto"
+          - "force_a"
+      safe_tweaks:
+        description: "Harmless extras enable karo (BFQ, FQ/FQ_CODEL, BBR) - sirf agar kernel me exist karte hon; defaults change nahi hote"
+        required: false
+        default: true
+        type: boolean
+      use_ccache:
+        description: "ccache use karo (rebuild fast, cache GitHub me save hota hai)"
+        required: false
+        default: true
+        type: boolean
+      patch_urls:
+        description: "Optional: raw .patch URLs (https), space se alag. Ek bhi fail hua to build ruk jayega (partial apply nahi hota)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  KERNEL_REPO:  "https://github.com/mahefooz1710/android_kernel_xiaomi_sdm660.git"
+  CLANG8_REPO:  "https://github.com/mahefooz1710/android_prebuilts_clang_host_linux-x86_clang-5220042.git"
+  CLANG8_BRANCH: "9.0"
+  GCC64_REPO:   "https://github.com/mahefooz1710/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git"
+  GCC32_REPO:   "https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9.git"
+  GCC_BRANCH:   "lineage-19.1"
+  AK3_REPO:     "https://github.com/mahefooz1710/AnyKernel3.git"
+  AK3_BRANCH:   "beryllium"
+  KBUILD_BUILD_USER: "MaheFooZ1710"
+  KBUILD_BUILD_HOST: "GitHubActions"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # ═══════════════════════════════════════════════════════════════════════
+      # 1. Config resolve + input validation
+      # ═══════════════════════════════════════════════════════════════════════
+      - name: Resolve config
+        id: cfg
+        env:
+          IN_VER: ${{ inputs.android_ver }}
+          IN_LV: ${{ inputs.localversion }}
+        run: |
+          set -euo pipefail
+          case "$IN_VER" in
+            11) BRANCH="lineage-18.1"; KSERIES="4.4"  ;;
+            12) BRANCH="lineage-19.1"; KSERIES="4.4"  ;;
+            13) BRANCH="lineage-20";   KSERIES="4.19" ;;
+            14) BRANCH="lineage-21";   KSERIES="4.19" ;;
+            *)  echo "::error::Unknown android_ver '$IN_VER'"; exit 1 ;;
+          esac
+
+          LV="${IN_LV//[[:space:]]/}"
+          if [[ -n "$LV" && ! "$LV" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::localversion me sirf letters, digits, '.', '_', '-' allowed hain"
+            exit 1
+          fi
+
+          {
+            echo "branch=${BRANCH}"
+            echo "kseries=${KSERIES}"
+            echo "localversion=${LV}"
+            echo "build_date=$(date -u +%Y%m%d-%H%M)"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Branch: ${BRANCH} | Kernel series: ${KSERIES} | LOCALVERSION: '${LV}'"
+
+      # ═══════════════════════════════════════════════════════════════════════
+      # 2. Dependencies  (4.19 ke liye clang-14 apt se; 4.4 ke liye repo wala clang 8)
+      # ═══════════════════════════════════════════════════════════════════════
+      - name: Install dependencies
+        env:
+          KSERIES: ${{ steps.cfg.outputs.kseries }}
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          PKGS="flex bison bc libssl-dev libelf-dev cpio lz4 zip unzip xz-utils ccache curl"
+          if [ "$KSERIES" = "4.19" ]; then
+            PKGS="$PKGS clang-14 lld-14 llvm-14"
+          fi
+          sudo apt-get update -qq
+          # shellcheck disable=SC2086
+          sudo apt-get install -y -qq --no-install-recommends $PKGS
+          df -h "$GITHUB_WORKSPACE" | tail -1
+
+      # ═══════════════════════════════════════════════════════════════════════
+      # 3. Toolchains
+      # ═══════════════════════════════════════════════════════════════════════
+      - name: Clone toolchains
+        env:
+          KSERIES: ${{ steps.cfg.outputs.kseries }}
+        run: |
+          set -euo pipefail
+          retry() {
+            local n=0
+            until "$@"; do
+              n=$((n+1))
+              [ "$n" -ge 3 ] && return 1
+              echo "retry $n: $*"; sleep 5
+            done
+          }
+          mkdir -p toolchain
+          retry git clone --depth=1 --single-branch -b "$GCC_BRANCH" "$GCC64_REPO" toolchain/gcc64
+          retry git clone --depth=1 --single-branch -b "$GCC_BRANCH" "$GCC32_REPO" toolchain/gcc32
+          if [ "$KSERIES" = "4.4" ]; then
+            retry git clone --depth=1 --single-branch -b "$CLANG8_BRANCH" "$CLANG8_REPO" toolchain/clang
+          fi
+
+      - name: Write build environment
+        env:
+          KSERIES: ${{ steps.cfg.outputs.kseries }}
+          USE_CCACHE: ${{ inputs.use_ccache }}
+        run: |
+          set -euo pipefail
+          W="$GITHUB_WORKSPACE"
+
+          if [ "$KSERIES" = "4.4" ]; then
+            CLANG_BIN="$W/toolchain/clang/bin"
+          else
+            CLANG_BIN="/usr/lib/llvm-14/bin"
+          fi
+
+          for t in "$CLANG_BIN/clang" "$W/toolchain/gcc64/bin/aarch64-linux-android-gcc" "$W/toolchain/gcc32/bin/arm-linux-androideabi-gcc"; do
+            [ -x "$t" ] || { echo "::error::Toolchain binary missing: $t"; exit 1; }
+          done
+
+          CLANG_VER="$("$CLANG_BIN/clang" --version | head -1)"
+          echo "clang : $CLANG_VER"
+          echo "gcc64 : $("$W/toolchain/gcc64/bin/aarch64-linux-android-gcc" --version | head -1)"
+          echo "gcc32 : $("$W/toolchain/gcc32/bin/arm-linux-androideabi-gcc" --version | head -1)"
+
+          CC_CMD="clang"
+          if [ "$USE_CCACHE" = "true" ]; then
+            CC_CMD="ccache clang"
+          fi
+
+          # build_env.sh har agle step me `source` hota hai (arrays env se pass nahi hote)
+          {
+            echo "export PATH=\"$CLANG_BIN:$W/toolchain/gcc64/bin:$W/toolchain/gcc32/bin:\$PATH\""
+            echo "export ARCH=arm64 SUBARCH=arm64"
+            echo "export CCACHE_DIR=\"\$HOME/.ccache\""
+            echo "export CCACHE_BASEDIR=\"$W\" CCACHE_NOHASHDIR=true CCACHE_CPP2=yes CCACHE_MAXSIZE=2G"
+            echo "export CCACHE_COMPILERCHECK='string:$CLANG_VER'"
+            echo "MAKE_ARGS=( O=out ARCH=arm64 CC=\"$CC_CMD\" CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-android- CROSS_COMPILE_ARM32=arm-linux-androideabi- )"
+          } > "$W/build_env.sh"
+
+          {
+            echo "CLANG_VER=${CLANG_VER}"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        if: ${{ inputs.use_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ steps.cfg.outputs.branch }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ steps.cfg.outputs.branch }}-
+
+      # ═══════════════════════════════════════════════════════════════════════
+      # 4. Kernel source (+ optional patches)
+      # ═══════════════════════════════════════════════════════════════════════
+      - name: Clone kernel source
+        env:
+          BRANCH: ${{ steps.cfg.outputs.branch }}
+        run: |
+          set -euo pipefail
+          n=0
+          until git clone --depth=1 --single-branch -b "$BRANCH" "$KERNEL_REPO" kernel; do
+            n=$((n+1)); [ "$n" -ge 3 ] && { echo "::error::Kernel clone failed"; exit 1; }
+            rm -rf kernel; sleep 5
+          done
+          cd kernel
+          git config user.email "ci@users.noreply.github.com"
+          git config user.name  "MaheFooZ1710 CI"
+          echo "Kernel HEAD: $(git log -1 --format='%h %s')"
+          head -4 Makefile
+
+      - name: Apply patches (optional)
+        if: ${{ inputs.patch_urls != '' }}
+        env:
+          PATCH_URLS: ${{ inputs.patch_urls }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/patches"
+          cd kernel
+          i=0
+          for url in $PATCH_URLS; do
+            case "$url" in
+              https://*) ;;
+              *) echo "::error::Sirf https:// URL allowed hai: $url"; exit 1 ;;
+            esac
+            i=$((i+1))
+            f="$GITHUB_WORKSPACE/patches/$(printf '%02d' "$i").patch"
+            curl -fsSL --retry 3 -o "$f" "$url" || { echo "::error::Download failed: $url"; exit 1; }
+            if ! git apply --check "$f"; then
+              echo "::error::Patch apply nahi ho paya (kernel se mismatch): $url"
+              exit 1
+            fi
+            git apply "$f"
+            echo "applied: $url"
+          done
+
+      # ═══════════════════════════════════════════════════════════════════════
+      # 5. Defconfig
+      # ═══════════════════════════════════════════════════════════════════════
+      - name: Generate .config
+        env:
+          KSERIES: ${{ steps.cfg.outputs.kseries }}
+          LV: ${{ steps.cfg.outputs.localversion }}
+          SAFE_TWEAKS: ${{ inputs.safe_tweaks }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source "$GITHUB_WORKSPACE/build_env.sh"
+          cd kernel
+
+          need() { [ -f "arch/arm64/configs/$1" ] || { echo "::error::Config missing in this kernel branch: $1"; ls arch/arm64/configs arch/arm64/configs/vendor 2>/dev/null | head -50; exit 1; }; }
+
+          if [ "$KSERIES" = "4.4" ]; then
+            need wayne_defconfig
+            make "${MAKE_ARGS[@]}" wayne_defconfig
+          else
+            need vendor/sdm660-perf_defconfig
+            need vendor/xiaomi/sdm660.config
+            need vendor/xiaomi/wayne.config
+            make "${MAKE_ARGS[@]}" vendor/sdm660-perf_defconfig
+            make "${MAKE_ARGS[@]}" vendor/xiaomi/sdm660.config
+            make "${MAKE_ARGS[@]}" vendor/xiaomi/wayne.config
+            if [ -f arch/arm64/configs/vendor/xiaomi/jasmine_sprout.config ]; then
+              make "${MAKE_ARGS[@]}" vendor/xiaomi/jasmine_sprout.config
+            fi
+          fi
+
+          SC="./scripts/config --file out/.config"
+
+          # Kernel name (LOCALVERSION_AUTO off => release string clean rehti hai, "-dirty/-gHASH" nahi lagta)
+          $SC --disable LOCALVERSION_AUTO
+          $SC --set-str LOCALVERSION "$LV"
+
+          # Safe tweaks: sirf wo symbols jo is kernel ke Kconfig me exist karte hain.
+          # Sab "available" banate hain (default scheduler/congestion control change NAHI hota).
+          WANT=""
+          if [ "$SAFE_TWEAKS" = "true" ]; then
+            sym_exists() { git grep -qE "^(menu)?config[[:space:]]+$1\$" -- '*Kconfig*'; }
+            for s in IOSCHED_BFQ NET_SCH_FQ NET_SCH_FQ_CODEL; do
+              if sym_exists "$s"; then WANT="$WANT $s"; else echo "skip CONFIG_$s (is kernel me exist nahi karta)"; fi
+            done
+            # BBR 'TCP_CONG_ADVANCED' menu ke andar hota hai, isliye wo bhi chahiye
+            if sym_exists TCP_CONG_BBR; then
+              WANT="$WANT TCP_CONG_ADVANCED TCP_CONG_BBR"
+            else
+              echo "skip CONFIG_TCP_CONG_BBR (is kernel me exist nahi karta)"
+            fi
+            for s in $WANT; do $SC --enable "$s"; done
+          fi
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          echo "── result ──"
+          for s in $WANT; do
+            if grep -qE "^CONFIG_${s}=y" out/.config; then
+              echo "applied  CONFIG_$s"
+            else
+              echo "IGNORED  CONFIG_$s (dependency unmet - build par asar nahi)"
+            fi
+          done
+          grep -E '^CONFIG_(LOCALVERSION|DEFAULT_IOSCHED|DEFAULT_TCP_CONG)=' out/.config
+
+      # ═══════════════════════════════════════════════════════════════════════
+      # 6. Compile
+      # ═══════════════════════════════════════════════════════════════════════
+      - name: Compile kernel
+        run: |
+          set -uo pipefail
+          # shellcheck disable=SC1091
+          source "$GITHUB_WORKSPACE/build_env.sh"
+          cd kernel
+          command -v ccache >/dev/null && ccache -z >/dev/null 2>&1 || true
+
+          START=$(date +%s)
+          make "${MAKE_ARGS[@]}" -j"$(nproc)" Image.gz-dtb 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          RC=${PIPESTATUS[0]}
+          END=$(date +%s)
+          echo "BUILD_SECS=$((END-START))" >> "$GITHUB_ENV"
+
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::Kernel build failed (make exit $RC)"
+            echo "──────── first errors ────────"
+            grep -nE "error:|Error [0-9]+|undefined reference|No rule to make target" "$GITHUB_WORKSPACE/build.log" | head -30 || true
+            echo "──────── last 60 lines ────────"
+            tail -60 "$GITHUB_WORKSPACE/build.log"
+            exit "$RC"
+          fi
+
+          set -e
+          command -v ccache >/dev/null && ccache -s 2>/dev/null | grep -iE "hit|miss|cache size" || true
+
+          IMG="out/arch/arm64/boot/Image.gz-dtb"
+          [ -s "$IMG" ] || { echo "::error::$IMG nahi bana"; exit 1; }
+          SZ=$(stat -c %s "$IMG")
+          echo "Image.gz-dtb = $SZ bytes"
+          # boot partition = 64 MiB (stock size, GPT XML me bhi unchanged)
+          [ "$SZ" -gt 4000000 ]  || { echo "::error::Image bahut chhota ($SZ B) - build suspicious"; exit 1; }
+          [ "$SZ" -lt 60000000 ] || { echo "::error::Image 64MiB boot partition me fit nahi hoga"; exit 1; }
+
+          # appended DTBs hone chahiye (magic d00dfeed) - warna phone boot nahi karega
+          python3 - "$IMG" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          n = data.count(b"\xd0\x0d\xfe\xed")
+          print("DTB blobs appended:", n)
+          sys.exit(0 if n > 0 else 1)
+          PY
+
+          echo "KERNEL_RELEASE=$(cat out/include/config/kernel.release)" >> "$GITHUB_ENV"
+
+      # ═══════════════════════════════════════════════════════════════════════
+      # 7. AnyKernel3 package
+      # ═══════════════════════════════════════════════════════════════════════
+      - name: Package AnyKernel3 zip
+        env:
+          BRANCH: ${{ steps.cfg.outputs.branch }}
+          BUILD_DATE: ${{ steps.cfg.outputs.build_date }}
+          SLOT_MODE: ${{ inputs.slot_mode }}
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --single-branch -b "$AK3_BRANCH" "$AK3_REPO" ak3
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb ak3/Image.gz-dtb
+
+          if [ "$SLOT_MODE" = "force_a" ]; then
+            BLOCK_LINE="block=/dev/block/bootdevice/by-name/boot_a;"
+            SLOT_LINE="is_slot_device=0;"
+          else
+            BLOCK_LINE="block=boot;"
+            SLOT_LINE="is_slot_device=auto;"
+          fi
+
+          # Sirf kernel replace hota hai; ramdisk (Magisk patched ho to bhi) untouched rehta hai.
+          cat > ak3/anykernel.sh <<AKEOF
+          # AnyKernel3 - Mi A2 (jasmine_sprout)
+          properties() { '
+          kernel.string=${KERNEL_RELEASE} (${BRANCH})
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=jasmine_sprout
+          device.name2=jasmine
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          '; }
+
+          ${BLOCK_LINE}
+          ${SLOT_LINE}
+          ramdisk_compression=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          AKEOF
+          sh -n ak3/anykernel.sh
+
+          rm -rf ak3/.git ak3/.github ak3/.gitignore ak3/README.md
+
+          ZIP="MiA2_Kernel_${KERNEL_RELEASE}_${BRANCH}_${BUILD_DATE}.zip"
+          (cd ak3 && zip -r9q "../${ZIP}" . -x "*.git*")
+          sha256sum "$ZIP" | tee "${ZIP}.sha256"
+          unzip -l "$ZIP" | tail -n +1 | head -30
+          echo "ZIP_NAME=${ZIP}" >> "$GITHUB_ENV"
+
+      # ═══════════════════════════════════════════════════════════════════════
+      # 8. Upload + summary
+      # ═══════════════════════════════════════════════════════════════════════
+      - name: Upload kernel zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiA2_Kernel_${{ steps.cfg.outputs.branch }}_${{ steps.cfg.outputs.build_date }}
+          path: |
+            ${{ env.ZIP_NAME }}
+            ${{ env.ZIP_NAME }}.sha256
+            build.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log (failure)
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: FAILED_build_log_${{ steps.cfg.outputs.build_date }}
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Summary
+        if: ${{ always() }}
+        env:
+          STATUS: ${{ job.status }}
+          BRANCH: ${{ steps.cfg.outputs.branch }}
+          KSERIES: ${{ steps.cfg.outputs.kseries }}
+        run: |
+          {
+            echo "## Mi A2 Kernel - ${STATUS}"
+            echo "| Key | Value |"
+            echo "|-----|-------|"
+            echo "| Branch | ${BRANCH} (kernel ${KSERIES}) |"
+            echo "| Release | ${KERNEL_RELEASE:-n/a} |"
+            echo "| Clang | ${CLANG_VER:-n/a} |"
+            echo "| Build time | ${BUILD_SECS:-n/a}s |"
+            echo "| Zip | ${ZIP_NAME:-n/a} |"
+          } >> "$GITHUB_STEP_SUMMARY"
